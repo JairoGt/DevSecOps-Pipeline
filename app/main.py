@@ -20,6 +20,11 @@ API_KEY    = "sk-prod-abc123xyz789"
 
 app = FastAPI(title="Vulnerable FastAPI App")
 
+@app.middleware("http")
+async def add_security_headers(request, call_next):
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    return response
 
 # ── Database setup (in-memory SQLite) ────────────────────────────────────────
 def init_db() -> sqlite3.Connection:

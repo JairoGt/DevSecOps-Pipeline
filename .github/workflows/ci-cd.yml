@@ -1,122 +1,183 @@
-name: CI/CD Pipeline
+name: Laboratorio DevSecOps
 
 on:
   push:
-    branches: ["main"]
+    branches: [main]
+  pull_request:
+    branches: [main]
   workflow_dispatch:
 
-
 permissions:
-  security-events: write
+  contents: read
 
 jobs:
-  Build:
+  build:
+    name: Compilar imagen FastAPI
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Build Docker image
-        run: docker build -t vuln-app ./app
-
-      - name: Save Docker Image as tar
-        run: docker save vuln-app -o vuln-app.tar
-
-      - name: Upload Image Artifact
-        uses: actions/upload-artifact@v4
+      - uses: actions/checkout@v6
         with:
-          name: vuln-app-image
-          path: vuln-app.tar
+          persist-credentials: false
 
+      - name: Construir y empaquetar la imagen
+        run: |
+          docker build --tag devsecops-lab:ci ./app
+          docker save --output devsecops-lab.tar devsecops-lab:ci
 
+      - uses: actions/upload-artifact@v4
+        with:
+          name: imagen-fastapi
+          path: devsecops-lab.tar
+          if-no-files-found: error
+          retention-days: 1
 
-  SonarQube-SAST:
+  sast:
+    name: SAST SonarQube Cloud
     runs-on: ubuntu-latest
-    needs: Build
+    timeout-minutes: 15
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           fetch-depth: 0
+          persist-credentials: false
 
-      - name: Run SonarCloud Scan
-        uses: SonarSource/sonarcloud-github-action@master
+      - name: Verificar acceso de SonarQube Cloud
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        run: |
+          if [[ -z "$SONAR_TOKEN" ]]; then
+            echo '::error::Configura SONAR_TOKEN como secreto del repositorio del laboratorio.'
+            exit 1
+          fi
+
+      - name: Analizar código y esperar el Quality Gate
+        uses: SonarSource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16 # v8.5.1
+        env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
 
-
-  Container-Image-Scan:
+  sca:
+    name: SCA e imagen Trivy
+    needs: build
     runs-on: ubuntu-latest
-    needs: Build
+    timeout-minutes: 20
     steps:
-      - name: Download image artifact
-        uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v4
         with:
-          name: vuln-app-image
+          name: imagen-fastapi
 
-      - name: Load image into Docker
-        run: docker load -i vuln-app.tar
-
-      - name: Run Trivy vulnerability scanner 
-        uses: aquasecurity/trivy-action@v0.35.0
+      - name: Analizar paquetes del sistema y bibliotecas instaladas
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
-          image-ref: vuln-app
-          exit-code: 1
-          severity: 'CRITICAL,HIGH'
+          scan-type: image
+          input: devsecops-lab.tar
+          scanners: vuln
+          vuln-type: os,library
+          severity: HIGH,CRITICAL
+          exit-code: '1'
           format: sarif
           output: trivy-results.sarif
+          limit-severities-for-sarif: 'true'
 
-      - name: Upload results to GitHub security
-        uses: github/codeql-action/upload-sarif@v4
-        if: always()
+      - name: Guardar reporte SARIF
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
         with:
-          sarif_file: trivy-results.sarif
+          name: reporte-trivy
+          path: trivy-results.sarif
+          if-no-files-found: error
 
-
-  ZAP-DAST:
+  dast:
+    name: DAST pasivo OWASP ZAP
+    needs: build
     runs-on: ubuntu-latest
-    needs: [SonarQube-SAST, Container-Image-Scan]
-    if: always()
+    timeout-minutes: 15
+    env:
+      ZAP_IMAGE: ghcr.io/zaproxy/zaproxy:stable
     steps:
-      - name: Download image artifact
-        uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v4
         with:
-          name: vuln-app-image
+          name: imagen-fastapi
 
-      - name: Load image into Docker
-        run: docker load -i vuln-app.tar
-
-      - name: Start vulnerable app
-        run: docker run -d --name vuln-app --network host vuln-app
-
-      - name: Wait for app to be ready
+      - name: Iniciar FastAPI en una red interna
         run: |
-          echo "Waiting for app to become available on port 8000..."
-          for i in $(seq 1 15); do
-            if curl -s -o /dev/null -w "%{http_code}" http://localhost:8000/ | grep -q "200"; then
-              echo "App is up on attempt $i!"
+          docker load --input devsecops-lab.tar
+          docker pull "$ZAP_IMAGE"
+          docker network create --internal devsecops-lab
+          docker run --detach --name devsecops-app --network devsecops-lab \
+            --cap-drop ALL --security-opt no-new-privileges devsecops-lab:ci
+
+          for attempt in {1..20}; do
+            if docker exec devsecops-app python -c \
+              'import urllib.request; urllib.request.urlopen("http://127.0.0.1:8000/", timeout=2).close()'; then
               exit 0
             fi
-            echo "Attempt $i/15 — not ready yet, retrying in 2s..."
             sleep 2
           done
-          echo "App never became available. Container logs:"
-          docker logs vuln-app
+
+          docker logs devsecops-app
+          echo '::error::FastAPI no respondió en el puerto 8000.'
           exit 1
 
-      - name: Run OWASP ZAP Baseline Scan
-        uses: zaproxy/action-full-scan@v0.13.0
-        with:
-          target: 'http://localhost:8000'
-          fail_action: 'high'
-          allow_issue_creation: false
-          cmd_options: '-j'
+      - name: Ejecutar ZAP Baseline y exigir la cabecera nosniff
+        run: |
+          mkdir -p zap-output
+          printf '10021\tFAIL\tX-Content-Type-Options Header Missing\n' > zap-output/rules.tsv
+          sudo chown 1000:1000 zap-output
 
-      - name: Upload ZAP Report
+          status=0
+          docker run --rm --network devsecops-lab \
+            --volume "$PWD/zap-output:/zap/wrk:rw" \
+            "$ZAP_IMAGE" zap-baseline.py --autooff \
+            -t http://devsecops-app:8000 -T 5 -c rules.tsv -I \
+            -r zap.html -J zap.json || status=$?
+
+          if [[ ! -s zap-output/zap.html || ! -s zap-output/zap.json ]]; then
+            echo '::error::ZAP no generó los dos reportes esperados.'
+            exit 1
+          fi
+
+          case "$status" in
+            0) echo 'Pasó la puerta DAST.' ;;
+            1) echo '::error::Falló la regla pasiva obligatoria de ZAP.' ;;
+            *) echo "::error::Error de ejecución de ZAP (código $status)." ;;
+          esac
+          exit "$status"
+
+      - name: Guardar reportes de ZAP
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
-        if: always()
         with:
-          name: zap-report
-          path: report_html.html
-    
+          name: reporte-zap
+          path: |
+            zap-output/zap.html
+            zap-output/zap.json
+          if-no-files-found: error
+
+      - name: Apagar contenedor y retirar red
+        if: ${{ always() }}
+        run: |
+          docker rm --force devsecops-app || true
+          docker network rm devsecops-lab || true
+
+  puerta-final:
+    name: Puerta final DevSecOps
+    needs: [build, sast, sca, dast]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Exigir que todos los controles pasen
+        env:
+          BUILD_RESULT: ${{ needs.build.result }}
+          SAST_RESULT: ${{ needs.sast.result }}
+          SCA_RESULT: ${{ needs.sca.result }}
+          DAST_RESULT: ${{ needs.dast.result }}
+        run: |
+          printf 'Build: %s\nSAST: %s\nSCA: %s\nDAST: %s\n' \
+            "$BUILD_RESULT" "$SAST_RESULT" "$SCA_RESULT" "$DAST_RESULT"
+          if [[ "$BUILD_RESULT" != success || "$SAST_RESULT" != success ||
+                "$SCA_RESULT" != success || "$DAST_RESULT" != success ]]; then
+            echo '::error::La puerta final requiere compilación y los tres controles de seguridad aprobados.'
+            exit 1
+          fi
